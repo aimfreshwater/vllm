@@ -1,0 +1,235 @@
+# Benchmark sweep workflow — each config is a separate job so you can
+# see per-config pass/fail status directly in the GitHub Actions UI.
+#
+# Trigger manually via workflow_dispatch, or call from another workflow
+# via workflow_call.
+name: Benchmark Sweep
+
+on:
+  workflow_dispatch:
+    inputs:
+      sweep_type:
+        description: "Sweep sub-command (serve | serve_workload | startup)"
+        required: true
+        default: "serve"
+        type: choice
+        options:
+          - serve
+          - serve_workload
+          - startup
+      serve_params:
+        description: "Path to serve parameter sweep JSON (relative to repo root)"
+        required: false
+        type: string
+      bench_params:
+        description: "Path to bench parameter sweep JSON (relative to repo root)"
+        required: false
+        type: string
+      serve_cmd:
+        description: "Serve command template (e.g. 'vllm serve meta-llama/...')"
+        required: false
+        default: ""
+        type: string
+      bench_cmd:
+        description: "Bench command template (e.g. 'vllm bench serve ...')"
+        required: false
+        default: ""
+        type: string
+      num_runs:
+        description: "Number of runs per config"
+        required: false
+        default: "1"
+        type: string
+      extra_args:
+        description: "Any extra CLI flags passed to `vllm bench sweep`"
+        required: false
+        default: ""
+        type: string
+
+  workflow_call:
+    inputs:
+      sweep_type:
+        required: true
+        type: string
+      serve_params:
+        required: false
+        type: string
+      bench_params:
+        required: false
+        type: string
+      serve_cmd:
+        required: false
+        type: string
+      bench_cmd:
+        required: false
+        type: string
+      num_runs:
+        required: false
+        type: string
+        default: "1"
+      extra_args:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  # ── Phase 1: read config files → build a matrix ────────────────────
+  generate-matrix:
+    name: "Generate sweep matrix"
+    runs-on: ubuntu-latest
+    outputs:
+      serve_matrix: ${{ steps.matrix.outputs.serve_matrix }}
+      bench_matrix: ${{ steps.matrix.outputs.bench_matrix }}
+      has_serve: ${{ steps.matrix.outputs.has_serve }}
+      has_bench: ${{ steps.matrix.outputs.has_bench }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - id: matrix
+        name: Build matrices from sweep configs
+        run: |
+          # Default: single empty config so the matrix always has ≥1 entry
+          SERVE='[{"name":"default","index":0,"params":"{}"}]'
+          BENCH='[{"name":"default","index":0,"params":"{}"}]'
+          HAS_SERVE="false"
+          HAS_BENCH="false"
+
+          if [[ -n "${{ inputs.serve_params }}" && -f "${{ inputs.serve_params }}" ]]; then
+            SERVE=$(python .github/scripts/sweep_matrix.py \
+              "${{ inputs.serve_params }}" --param-type serve)
+            HAS_SERVE="true"
+          fi
+
+          if [[ -n "${{ inputs.bench_params }}" && -f "${{ inputs.bench_params }}" ]]; then
+            BENCH=$(python .github/scripts/sweep_matrix.py \
+              "${{ inputs.bench_params }}" --param-type bench)
+            HAS_BENCH="true"
+          fi
+
+          echo "serve_matrix=$SERVE" >> "$GITHUB_OUTPUT"
+          echo "bench_matrix=$BENCH" >> "$GITHUB_OUTPUT"
+          echo "has_serve=$HAS_SERVE" >> "$GITHUB_OUTPUT"
+          echo "has_bench=$HAS_BENCH" >> "$GITHUB_OUTPUT"
+
+          echo "### Serve matrix" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          echo "$SERVE" | python -m json.tool >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          echo "### Bench matrix" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          echo "$BENCH" | python -m json.tool >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Phase 2: run each (serve × bench) combo as its own job ─────────
+  sweep:
+    name: "sweep / ${{ matrix.serve.name }} × ${{ matrix.bench.name }}"
+    needs: generate-matrix
+    runs-on: ubuntu-latest  # Change to self-hosted / GPU runner as needed
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        serve: ${{ fromJson(needs.generate-matrix.outputs.serve_matrix) }}
+        bench: ${{ fromJson(needs.generate-matrix.outputs.bench_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install vllm (editable)
+        run: pip install -e ".[benchmark]" 2>/dev/null || pip install -e .
+
+      - name: Write per-job param files
+        run: |
+          mkdir -p /tmp/sweep-params
+          echo '${{ matrix.serve.params }}' > /tmp/sweep-params/serve.json
+          echo '[${{ matrix.serve.params }}]' > /tmp/sweep-params/serve_list.json
+          echo '${{ matrix.bench.params }}' > /tmp/sweep-params/bench.json
+          echo '[${{ matrix.bench.params }}]' > /tmp/sweep-params/bench_list.json
+
+      - name: "Run: ${{ matrix.serve.name }} × ${{ matrix.bench.name }}"
+        id: bench
+        run: |
+          set -euo pipefail
+
+          SWEEP_TYPE="${{ inputs.sweep_type }}"
+          ARGS=()
+
+          # ── serve / serve_workload need --serve-cmd & --bench-cmd
+          if [[ "$SWEEP_TYPE" == "serve" || "$SWEEP_TYPE" == "serve_workload" ]]; then
+            if [[ -n "${{ inputs.serve_cmd }}" ]]; then
+              ARGS+=(--serve-cmd "${{ inputs.serve_cmd }}")
+            fi
+            if [[ -n "${{ inputs.bench_cmd }}" ]]; then
+              ARGS+=(--bench-cmd "${{ inputs.bench_cmd }}")
+            fi
+            ARGS+=(--serve-params /tmp/sweep-params/serve_list.json)
+            ARGS+=(--bench-params /tmp/sweep-params/bench_list.json)
+          fi
+
+          # ── startup only needs --serve-params
+          if [[ "$SWEEP_TYPE" == "startup" ]]; then
+            ARGS+=(--serve-params /tmp/sweep-params/serve_list.json)
+          fi
+
+          ARGS+=(--num-runs "${{ inputs.num_runs || '1' }}")
+          ARGS+=(--experiment-name "gha-${{ github.run_id }}-${{ matrix.serve.index }}-${{ matrix.bench.index }}")
+          ARGS+=(--show-stdout)
+
+          # Extra user-supplied flags
+          if [[ -n "${{ inputs.extra_args }}" ]]; then
+            ARGS+=(${{ inputs.extra_args }})
+          fi
+
+          echo "::group::Command"
+          echo "vllm bench sweep $SWEEP_TYPE ${ARGS[*]}"
+          echo "::endgroup::"
+
+          vllm bench sweep "$SWEEP_TYPE" "${ARGS[@]}"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "results-${{ matrix.serve.name }}-${{ matrix.bench.name }}"
+          path: results/
+          if-no-files-found: ignore
+
+  # ── Phase 3: summary job ───────────────────────────────────────────
+  summary:
+    name: "Sweep summary"
+    if: always()
+    needs: [generate-matrix, sweep]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-results/
+
+      - name: Build summary table
+        run: |
+          echo "## Benchmark Sweep Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Config | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|--------|--------|" >> "$GITHUB_STEP_SUMMARY"
+
+          # Walk downloaded artifacts
+          for dir in all-results/results-*/; do
+            config_name=$(basename "$dir" | sed 's/^results-//')
+            if ls "$dir"/**/*.json 1>/dev/null 2>&1; then
+              echo "| $config_name | :white_check_mark: Pass |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $config_name | :x: Fail |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "_Run ID: ${{ github.run_id }}_" >> "$GITHUB_STEP_SUMMARY"
