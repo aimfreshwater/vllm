@@ -210,6 +210,16 @@ def _comb_is_valid(
     )
 
 
+@dataclass
+class CombResult:
+    """Result of a single (serve × bench) combination."""
+
+    serve_name: str
+    bench_name: str
+    status: str  # "pass", "fail", "skip"
+    error: str | None = None
+
+
 def run_comb(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -249,6 +259,22 @@ def run_comb(
     return comb_data
 
 
+def _write_status_file(experiment_dir: Path, results: list[CombResult]):
+    """Write a JSON status file with per-config pass/fail information."""
+    status_path = experiment_dir / "status.json"
+    records = [
+        {
+            "serve": r.serve_name,
+            "bench": r.bench_name,
+            "status": r.status,
+            "error": r.error,
+        }
+        for r in results
+    ]
+    with status_path.open("w") as f:
+        json.dump(records, f, indent=4)
+
+
 def run_combs(
     serve_cmd: list[str],
     bench_cmd: list[str],
@@ -264,6 +290,8 @@ def run_combs(
     dry_run: bool,
 ):
     all_data = list[dict[str, object]]()
+    comb_results = list[CombResult]()
+
     for serve_comb in serve_params:
         with server_ctx(
             serve_cmd,
@@ -277,26 +305,68 @@ def run_combs(
         ) as server:
             for bench_comb in bench_params:
                 base_path = _get_comb_base_path(experiment_dir, serve_comb, bench_comb)
+                serve_name = serve_comb.name or "default"
+                bench_name = bench_comb.name or "default"
 
-                comb_data = run_comb(
-                    server,
-                    bench_cmd,
-                    serve_comb=serve_comb,
-                    bench_comb=bench_comb,
-                    link_vars=link_vars,
-                    base_path=base_path,
-                    num_runs=num_runs,
-                    dry_run=dry_run,
-                )
+                try:
+                    comb_data = run_comb(
+                        server,
+                        bench_cmd,
+                        serve_comb=serve_comb,
+                        bench_comb=bench_comb,
+                        link_vars=link_vars,
+                        base_path=base_path,
+                        num_runs=num_runs,
+                        dry_run=dry_run,
+                    )
+                except Exception as exc:
+                    print(f"[FAILED] {serve_name} × {bench_name}: {exc}")
+                    comb_results.append(
+                        CombResult(
+                            serve_name=serve_name,
+                            bench_name=bench_name,
+                            status="fail",
+                            error=str(exc),
+                        )
+                    )
+                    continue
 
                 if comb_data is not None:
                     all_data.extend(comb_data)
+                    comb_results.append(
+                        CombResult(
+                            serve_name=serve_name,
+                            bench_name=bench_name,
+                            status="pass",
+                        )
+                    )
+                else:
+                    # dry_run or skipped due to link_vars
+                    comb_results.append(
+                        CombResult(
+                            serve_name=serve_name,
+                            bench_name=bench_name,
+                            status="skip",
+                        )
+                    )
 
     if dry_run:
         return None
 
+    _write_status_file(experiment_dir, comb_results)
+
     combined_df = pd.DataFrame.from_records(all_data)
     combined_df.to_csv(experiment_dir / "summary.csv")
+
+    failed = [r for r in comb_results if r.status == "fail"]
+    if failed:
+        print(f"\n[SWEEP SUMMARY] {len(failed)} config(s) failed:")
+        for r in failed:
+            print(f"  - {r.serve_name} × {r.bench_name}: {r.error}")
+        raise RuntimeError(
+            f"{len(failed)} benchmark config(s) failed. "
+            "Use `--resume` to re-run only the failed configs."
+        )
 
     return combined_df
 

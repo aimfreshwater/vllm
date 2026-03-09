@@ -1,5 +1,7 @@
-# Benchmark sweep workflow — each config is a separate job so you can
-# see per-config pass/fail status directly in the GitHub Actions UI.
+# Benchmark sweep workflow — runs all configs in a single job (one model load)
+# with per-config pass/fail status in the Step Summary.
+#
+# Re-running the job uses --resume to skip already-passed configs.
 #
 # Trigger manually via workflow_dispatch, or call from another workflow
 # via workflow_call.
@@ -73,69 +75,10 @@ on:
         default: ""
 
 jobs:
-  # ── Phase 1: read config files → build a matrix ────────────────────
-  generate-matrix:
-    name: "Generate sweep matrix"
-    runs-on: ubuntu-latest
-    outputs:
-      serve_matrix: ${{ steps.matrix.outputs.serve_matrix }}
-      bench_matrix: ${{ steps.matrix.outputs.bench_matrix }}
-      has_serve: ${{ steps.matrix.outputs.has_serve }}
-      has_bench: ${{ steps.matrix.outputs.has_bench }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - id: matrix
-        name: Build matrices from sweep configs
-        run: |
-          # Default: single empty config so the matrix always has ≥1 entry
-          SERVE='[{"name":"default","index":0,"params":"{}"}]'
-          BENCH='[{"name":"default","index":0,"params":"{}"}]'
-          HAS_SERVE="false"
-          HAS_BENCH="false"
-
-          if [[ -n "${{ inputs.serve_params }}" && -f "${{ inputs.serve_params }}" ]]; then
-            SERVE=$(python .github/scripts/sweep_matrix.py \
-              "${{ inputs.serve_params }}" --param-type serve)
-            HAS_SERVE="true"
-          fi
-
-          if [[ -n "${{ inputs.bench_params }}" && -f "${{ inputs.bench_params }}" ]]; then
-            BENCH=$(python .github/scripts/sweep_matrix.py \
-              "${{ inputs.bench_params }}" --param-type bench)
-            HAS_BENCH="true"
-          fi
-
-          echo "serve_matrix=$SERVE" >> "$GITHUB_OUTPUT"
-          echo "bench_matrix=$BENCH" >> "$GITHUB_OUTPUT"
-          echo "has_serve=$HAS_SERVE" >> "$GITHUB_OUTPUT"
-          echo "has_bench=$HAS_BENCH" >> "$GITHUB_OUTPUT"
-
-          echo "### Serve matrix" >> "$GITHUB_STEP_SUMMARY"
-          echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          echo "$SERVE" | python -m json.tool >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-          echo "### Bench matrix" >> "$GITHUB_STEP_SUMMARY"
-          echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          echo "$BENCH" | python -m json.tool >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-  # ── Phase 2: run each (serve × bench) combo as its own job ─────────
   sweep:
-    name: "sweep / ${{ matrix.serve.name }} × ${{ matrix.bench.name }}"
-    needs: generate-matrix
+    name: "Benchmark Sweep"
     runs-on: ubuntu-latest  # Change to self-hosted / GPU runner as needed
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        serve: ${{ fromJson(needs.generate-matrix.outputs.serve_matrix) }}
-        bench: ${{ fromJson(needs.generate-matrix.outputs.bench_matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -146,21 +89,23 @@ jobs:
       - name: Install vllm (editable)
         run: pip install -e ".[benchmark]" 2>/dev/null || pip install -e .
 
-      - name: Write per-job param files
-        run: |
-          mkdir -p /tmp/sweep-params
-          echo '${{ matrix.serve.params }}' > /tmp/sweep-params/serve.json
-          echo '[${{ matrix.serve.params }}]' > /tmp/sweep-params/serve_list.json
-          echo '${{ matrix.bench.params }}' > /tmp/sweep-params/bench.json
-          echo '[${{ matrix.bench.params }}]' > /tmp/sweep-params/bench_list.json
+      - name: Restore previous results (for resume)
+        id: cache-results
+        uses: actions/cache@v4
+        with:
+          path: results/
+          key: sweep-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sweep-${{ github.run_id }}-
 
-      - name: "Run: ${{ matrix.serve.name }} × ${{ matrix.bench.name }}"
+      - name: Run benchmark sweep
         id: bench
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           SWEEP_TYPE="${{ inputs.sweep_type }}"
           ARGS=()
+          EXPERIMENT_NAME="gha-${{ github.run_id }}"
 
           # ── serve / serve_workload need --serve-cmd & --bench-cmd
           if [[ "$SWEEP_TYPE" == "serve" || "$SWEEP_TYPE" == "serve_workload" ]]; then
@@ -170,18 +115,30 @@ jobs:
             if [[ -n "${{ inputs.bench_cmd }}" ]]; then
               ARGS+=(--bench-cmd "${{ inputs.bench_cmd }}")
             fi
-            ARGS+=(--serve-params /tmp/sweep-params/serve_list.json)
-            ARGS+=(--bench-params /tmp/sweep-params/bench_list.json)
+            if [[ -n "${{ inputs.serve_params }}" ]]; then
+              ARGS+=(--serve-params "${{ inputs.serve_params }}")
+            fi
+            if [[ -n "${{ inputs.bench_params }}" ]]; then
+              ARGS+=(--bench-params "${{ inputs.bench_params }}")
+            fi
           fi
 
           # ── startup only needs --serve-params
           if [[ "$SWEEP_TYPE" == "startup" ]]; then
-            ARGS+=(--serve-params /tmp/sweep-params/serve_list.json)
+            if [[ -n "${{ inputs.serve_params }}" ]]; then
+              ARGS+=(--serve-params "${{ inputs.serve_params }}")
+            fi
           fi
 
           ARGS+=(--num-runs "${{ inputs.num_runs || '1' }}")
-          ARGS+=(--experiment-name "gha-${{ github.run_id }}-${{ matrix.serve.index }}-${{ matrix.bench.index }}")
+          ARGS+=(--experiment-name "$EXPERIMENT_NAME")
           ARGS+=(--show-stdout)
+
+          # Use --resume if previous results exist
+          if [[ -d "results/$EXPERIMENT_NAME" ]]; then
+            echo "Found previous results, using --resume to skip passed configs"
+            ARGS+=(--resume)
+          fi
 
           # Extra user-supplied flags
           if [[ -n "${{ inputs.extra_args }}" ]]; then
@@ -194,42 +151,69 @@ jobs:
 
           vllm bench sweep "$SWEEP_TYPE" "${ARGS[@]}"
 
+      - name: Generate Step Summary
+        if: always()
+        run: |
+          EXPERIMENT_NAME="gha-${{ github.run_id }}"
+          STATUS_FILE="results/$EXPERIMENT_NAME/status.json"
+
+          echo "## Benchmark Sweep Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -f "$STATUS_FILE" ]]; then
+            echo "| Serve Config | Bench Config | Status | Error |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|:------------|:------------|:------:|:------|" >> "$GITHUB_STEP_SUMMARY"
+
+            python3 -c "
+          import json, sys
+
+          with open('$STATUS_FILE') as f:
+              results = json.load(f)
+
+          for r in results:
+              status = r['status']
+              if status == 'pass':
+                  icon = ':white_check_mark: Pass'
+              elif status == 'fail':
+                  icon = ':x: Fail'
+              else:
+                  icon = ':fast_forward: Skip'
+              error = r.get('error') or ''
+              # Truncate long errors for the table
+              if len(error) > 80:
+                  error = error[:80] + '...'
+              # Escape pipe characters in error messages
+              error = error.replace('|', '\\|')
+              print(f'| {r[\"serve\"]} | {r[\"bench\"]} | {icon} | {error} |')
+          "
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+
+            # Summary counts
+            python3 -c "
+          import json
+
+          with open('$STATUS_FILE') as f:
+              results = json.load(f)
+
+          total = len(results)
+          passed = sum(1 for r in results if r['status'] == 'pass')
+          failed = sum(1 for r in results if r['status'] == 'fail')
+          skipped = sum(1 for r in results if r['status'] == 'skip')
+
+          print(f'**Total:** {total} | **Passed:** {passed} | **Failed:** {failed} | **Skipped:** {skipped}')
+          " >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "> :warning: No status file found at \`$STATUS_FILE\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "> The sweep may have failed before producing any results." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "_Run ID: ${{ github.run_id }} | Attempt: ${{ github.run_attempt }}_" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: "results-${{ matrix.serve.name }}-${{ matrix.bench.name }}"
+          name: sweep-results
           path: results/
           if-no-files-found: ignore
-
-  # ── Phase 3: summary job ───────────────────────────────────────────
-  summary:
-    name: "Sweep summary"
-    if: always()
-    needs: [generate-matrix, sweep]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: all-results/
-
-      - name: Build summary table
-        run: |
-          echo "## Benchmark Sweep Results" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Config | Status |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|--------|--------|" >> "$GITHUB_STEP_SUMMARY"
-
-          # Walk downloaded artifacts
-          for dir in all-results/results-*/; do
-            config_name=$(basename "$dir" | sed 's/^results-//')
-            if ls "$dir"/**/*.json 1>/dev/null 2>&1; then
-              echo "| $config_name | :white_check_mark: Pass |" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "| $config_name | :x: Fail |" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
-
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "_Run ID: ${{ github.run_id }}_" >> "$GITHUB_STEP_SUMMARY"
